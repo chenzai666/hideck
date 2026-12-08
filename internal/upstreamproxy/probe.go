@@ -72,6 +72,73 @@ func (r ProbeResult) FailureSummary() string {
 
 func ProbeSOCKS5(ctx context.Context, cfg ProbeConfig) (ProbeResult, error) {
 	startedAt := time.Now()
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	probeCtx, cancel := context.WithDeadline(ctx, probeDeadline(ctx, timeout))
+	defer cancel()
+
+	targets := cfg.UDPProbeTargets
+	if len(targets) == 0 {
+		targets = defaultUDPProbeTargets()
+	}
+	ipv4, ipv6 := splitUDPProbeTargets(targets)
+	if len(ipv4) == 0 || len(ipv6) == 0 || strings.TrimSpace(cfg.ProxyAddr) == "" {
+		return probeSOCKS5Association(probeCtx, cfg, targets, startedAt)
+	}
+
+	// A relay can abort an entire association if it cannot forward to one
+	// address family. Keep IPv4 and IPv6 DNS traffic on separate associations.
+	type outcome struct {
+		result ProbeResult
+		err    error
+	}
+	outcomes := make(chan outcome, 2)
+	for _, group := range [][]string{ipv4, ipv6} {
+		go func(targets []string) {
+			result, err := probeSOCKS5Association(probeCtx, cfg, targets, startedAt)
+			outcomes <- outcome{result: result, err: err}
+		}(group)
+	}
+	first := <-outcomes
+	if first.err == nil {
+		return first.result, nil
+	}
+	second := <-outcomes
+	if second.err == nil || probeStageRank(second.result.Stage) > probeStageRank(first.result.Stage) {
+		return second.result, second.err
+	}
+	return first.result, first.err
+}
+
+func probeStageRank(stage string) int {
+	switch stage {
+	case ProbeStageUDPRelay:
+		return 3
+	case ProbeStageUDPAssociate:
+		return 2
+	case ProbeStageHandshake:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func splitUDPProbeTargets(targets []string) (ipv4, ipv6 []string) {
+	for _, target := range targets {
+		host, _, _ := net.SplitHostPort(strings.TrimSpace(target))
+		ip := net.ParseIP(host)
+		if ip != nil && ip.To4() == nil {
+			ipv6 = append(ipv6, target)
+		} else {
+			ipv4 = append(ipv4, target)
+		}
+	}
+	return ipv4, ipv6
+}
+
+func probeSOCKS5Association(probeCtx context.Context, cfg ProbeConfig, targets []string, startedAt time.Time) (ProbeResult, error) {
 	result := ProbeResult{
 		ProxyAddr: strings.TrimSpace(cfg.ProxyAddr),
 		Stage:     ProbeStageTCPConnect,
@@ -81,14 +148,7 @@ func ProbeSOCKS5(ctx context.Context, cfg ProbeConfig) (ProbeResult, error) {
 		return finalizeProbeResult(result, startedAt), errors.New(result.Error)
 	}
 
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	deadline := probeDeadline(ctx, timeout)
-	probeCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-
+	deadline, _ := probeCtx.Deadline()
 	dialer := &net.Dialer{Deadline: deadline}
 	conn, err := dialer.DialContext(probeCtx, "tcp", result.ProxyAddr)
 	if err != nil {
@@ -96,6 +156,8 @@ func ProbeSOCKS5(ctx context.Context, cfg ProbeConfig) (ProbeResult, error) {
 		return finalizeProbeResult(result, startedAt), err
 	}
 	defer conn.Close()
+	stopControl := context.AfterFunc(probeCtx, func() { _ = conn.Close() })
+	defer stopControl()
 
 	result.Reachable = true
 	if err := conn.SetDeadline(deadline); err != nil {
@@ -119,6 +181,8 @@ func ProbeSOCKS5(ctx context.Context, cfg ProbeConfig) (ProbeResult, error) {
 		return finalizeProbeResult(result, startedAt), err
 	}
 	defer udpConn.Close()
+	stopRelay := context.AfterFunc(probeCtx, func() { _ = udpConn.Close() })
+	defer stopRelay()
 
 	relayAddr, err := probeUDPAssociate(probeCtx, conn, udpConn.LocalAddr().(*net.UDPAddr))
 	if err != nil {
@@ -129,7 +193,7 @@ func ProbeSOCKS5(ctx context.Context, cfg ProbeConfig) (ProbeResult, error) {
 	result.RelayAddr = relayAddr.String()
 	result.Stage = ProbeStageUDPRelay
 
-	target, err := probeUDPRelay(probeCtx, udpConn, relayAddr, cfg.UDPProbeTargets, deadline)
+	target, err := probeUDPRelay(probeCtx, udpConn, relayAddr, targets, deadline)
 	if err != nil {
 		result.Error = err.Error()
 		return finalizeProbeResult(result, startedAt), err

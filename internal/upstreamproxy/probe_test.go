@@ -183,6 +183,79 @@ func TestDefaultUDPProbeTargetsCoverBothAddressFamilies(t *testing.T) {
 	}
 }
 
+func TestProbeSOCKS5IsolatesUnreachableIPv6Destination(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for range 2 {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				if _, err := io.ReadFull(conn, make([]byte, 3)); err != nil {
+					return
+				}
+				if _, err := conn.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(conn, make([]byte, 10)); err != nil {
+					return
+				}
+				if _, err := conn.Write(buildUDPAssociateResponse(relay.LocalAddr().(*net.UDPAddr))); err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	go func() {
+		var ipv4Client, ipv6Client, ipv4Target *net.UDPAddr
+		var ipv4Payload []byte
+		buffer := make([]byte, 2048)
+		for range 2 {
+			n, client, err := relay.ReadFromUDP(buffer)
+			if err != nil {
+				return
+			}
+			target, payload, err := decodeSOCKS5UDPDatagram(buffer[:n])
+			if err != nil || len(payload) < 4 {
+				return
+			}
+			if target.IP.To4() == nil {
+				ipv6Client = client
+				continue
+			}
+			ipv4Client, ipv4Target = client, target
+			ipv4Payload = append([]byte(nil), payload...)
+		}
+		if ipv4Client == nil || ipv6Client == nil || sameUDPAddr(ipv4Client, ipv6Client) {
+			return
+		}
+		ipv4Payload[2] |= 0x80
+		_, _ = relay.WriteToUDP(buildSOCKS5UDPDatagram(ipv4Target, ipv4Payload), ipv4Client)
+	}()
+
+	result, err := ProbeSOCKS5(context.Background(), ProbeConfig{
+		ProxyAddr:       listener.Addr().String(),
+		Timeout:         2 * time.Second,
+		UDPProbeTargets: []string{"192.0.2.53:53", "[2001:db8::53]:53"},
+	})
+	if err != nil || !result.OK() || result.UDPProbeTarget != "192.0.2.53:53" {
+		t.Fatalf("expected valid IPv4 reply on its own association: %+v, %v", result, err)
+	}
+}
+
 func startProbeServer(t *testing.T, handler func(net.Conn)) string {
 	return startProbeServerOn(t, "tcp", "127.0.0.1:0", handler)
 }
